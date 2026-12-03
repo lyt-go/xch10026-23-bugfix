@@ -23,6 +23,8 @@ from app.services.borehole_record import BoreholeRecordService
 from app.services.survey_report import SurveyReportService
 from app.services.equipment_calib import EquipmentCalibService
 from app.services.quality_check import QualityCheckService
+from app.services.sealing_preparation import SealingPreparationService
+from app.services.abnormal_handling import AbnormalHandlingService
 
 router = APIRouter(prefix="/api", tags=["业务资源"])
 
@@ -100,17 +102,31 @@ def get_entry(module: str, entry_id: int) -> dict[str, Any]:
 @router.post("/{module}", response_model=ActionResult)
 def create_entry(module: str, payload: EntryPayload) -> ActionResult:
     service = require_service(module)
-    entry, missing = service.create_entry(payload.values)
-    if missing:
-        return ActionResult(ok=False, message=f"缺少必填字段：{'、'.join(missing)}")
+    entry, errors = service.create_entry(payload.values, payload.request_id)
+    if errors:
+        missing = [e for e in errors if e.startswith("register_missing_")]
+        if len(missing) == len(errors):
+            message = f"缺少必填字段：{'、'.join(missing)}"
+        else:
+            # 业务校验类错误（如重复办理、异常阻断）直接回传领域错误码。
+            message = "、".join(errors)
+        return ActionResult(ok=False, message=message)
     return ActionResult(ok=True, message=f"{service.ENTITY}已登记", entry=entry)
 
 
 @router.post("/{module}/{entry_id}/actions", response_model=ActionResult)
 def run_action(module: str, entry_id: int, payload: ActionPayload) -> ActionResult:
     service = require_service(module)
-    entry, message = service.run_action(entry_id, payload.action.strip())
-    return ActionResult(ok=entry is not None, message=message, entry=entry)
+    entry, message, blocking, replayed = service.run_action(
+        entry_id, payload.action.strip(), payload.request_id, payload.remark
+    )
+    return ActionResult(
+        ok=entry is not None,
+        message=message,
+        entry=entry,
+        blocking=blocking,
+        replayed=replayed,
+    )
 
 
 # ---- 跨模块增强端点 ----
@@ -161,3 +177,39 @@ def quality_audit() -> dict[str, Any]:
     """全模块质量审计。"""
     service = QualityCheckService()
     return service.audit_all_modules()
+
+
+# ---- 封孔联动与异常观测回执 ----
+
+@router.get("/sealing/borehole/{borehole_id}/detail")
+def sealing_detail(borehole_id: str) -> dict[str, Any]:
+    """钻孔详情的封孔入口：关联本孔实际阻断的观测、准备回执与现场交接。"""
+    service = BoreholeRecordService()
+    result = service.get_sealing_detail(borehole_id)
+    if "error" in result:
+        raise HTTPException(status_code=404, detail=result["error"])
+    return result
+
+
+@router.get("/sealing/preparation/{prep_no}")
+def preparation_resume(prep_no: str) -> dict[str, Any]:
+    """工长用原准备号恢复：识别原准备恢复、退回待重新核验或已封孔。"""
+    service = SealingPreparationService()
+    result = service.get_preparation_detail(prep_no)
+    if result is None:
+        raise HTTPException(status_code=404, detail=f"准备回执 {prep_no} 不存在")
+    return result
+
+
+@router.get("/abnormal/borehole/{borehole_id}/handling")
+def borehole_abnormal_handling(borehole_id: str) -> dict[str, Any]:
+    """查询钻孔的异常观测处置：原测量值、处置过程与复测结论全程可查。"""
+    service = AbnormalHandlingService()
+    rows = service.list_for_borehole(borehole_id)
+    active = service.active_handling_for_borehole(borehole_id)
+    return {
+        "borehole_id": borehole_id,
+        "active_handling": active,
+        "handlings": rows,
+        "total": len(rows),
+    }

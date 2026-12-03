@@ -4,23 +4,48 @@ import {
   createEntry,
   downloadEntries,
   listEntries,
+  makeRequestId,
   moduleMeta,
   runAction as applyAction,
   fetchCrossSummary,
   fetchCrossChain,
+  fetchSealingDetail,
+  fetchPreparationResume,
 } from '@/api/backend-service'
-import type { EntryRow } from '@/data/types'
+import type { ActionResult, BlockingInfo, EntryRow } from '@/data/types'
+
+// 新封孔模块的指标口径与通用四态模块不同，单独声明。
+const SPECIAL_METRICS: Record<string, (rows: EntryRow[]) => number[]> = {
+  sealing_preparation: (rows) => [
+    rows.length,
+    rows.filter((r) => ['待施工', '已退回', '已接收', '待复核'].includes(String(r.status))).length,
+    rows.filter((r) => r.status === '已封孔').length,
+  ],
+  sealing_handover: (rows) => [
+    rows.length,
+    rows.filter((r) => r.status === '待复核').length,
+    rows.filter((r) => r.status === '已确认').length,
+  ],
+  abnormal_handling: (rows) => [
+    rows.length,
+    rows.filter((r) => r.status === '待处置').length,
+    rows.filter((r) => r.status === '已关闭').length,
+  ],
+}
 
 export function useWorkbench(moduleKey: Ref<string>) {
   const meta = moduleMeta(moduleKey.value)
   const rows = ref<EntryRow[]>([])
   const total = ref(0)
   const errorMessage = ref('')
+  const noticeMessage = ref('')
   const filters = ref<Record<string, string>>({})
   const filterFields = meta.fields.slice(0, 3)
   const showCreate = ref(false)
   const creating = ref(false)
   const createValues = ref<Record<string, string>>({})
+  // 同一张登记表单在重试时沿用同一幂等键，重投回到同一份回执。
+  const createRequestId = ref('')
 
   const showCrossFeatures = computed(() =>
     ['borehole_record', 'stratum_layer', 'soil_sample', 'lab_test',
@@ -32,18 +57,32 @@ export function useWorkbench(moduleKey: Ref<string>) {
   const crossSummary = ref<any>(null)
   const selectedRow = ref<EntryRow | null>(null)
   const rowCrossChain = ref<any>(null)
+  const sealingInfo = ref<any>(null)
+  const resumeInfo = ref<any>(null)
+  const lastBlocking = ref<BlockingInfo | null>(null)
 
-  const stats = computed(() => [
-    { label: meta.metrics[0], value: total.value },
-    { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
-    {
-      label: meta.metrics[2],
-      value: rows.value.filter(
-        (row) => row.status === (meta.statuses.includes('已确认')
-          ? '已确认' : meta.statuses[meta.statuses.length - 1])
-      ).length,
-    },
-  ])
+  const stats = computed(() => {
+    const special = SPECIAL_METRICS[meta.key]
+    if (special) {
+      const [first, second, third] = special(rows.value)
+      return [
+        { label: meta.metrics[0], value: first },
+        { label: meta.metrics[1], value: second },
+        { label: meta.metrics[2], value: third },
+      ]
+    }
+    return [
+      { label: meta.metrics[0], value: total.value },
+      { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
+      {
+        label: meta.metrics[2],
+        value: rows.value.filter(
+          (row) => row.status === (meta.statuses.includes('已确认')
+            ? '已确认' : meta.statuses[meta.statuses.length - 1])
+        ).length,
+      },
+    ]
+  })
 
   const statusSummary = computed(() =>
     meta.statuses.map((status) => ({
@@ -106,6 +145,8 @@ export function useWorkbench(moduleKey: Ref<string>) {
       '待开孔': 'badge-pending', '钻进中': 'badge-progress', '已终孔': 'badge-active', '已封孔': 'badge-done',
       '已报告': 'badge-done', '已通过': 'badge-done', '已发布': 'badge-done',
       '已归档': 'badge-done', '已备份': 'badge-done',
+      '待施工': 'badge-pending', '已退回': 'badge-pending', '已接收': 'badge-active',
+      '待复核': 'badge-pending', '待处置': 'badge-pending', '已关闭': 'badge-done', '已确认': 'badge-done',
     }
     return map[status] || ''
   }
@@ -125,8 +166,15 @@ export function useWorkbench(moduleKey: Ref<string>) {
   }
 
   function openCreate() {
+    if (meta.readonly) {
+      // 异常处置等台账由领域动作联动生成，手工登记只会造出第二条处置。
+      errorMessage.value = '该模块为联动台账，记录由业务动作自动生成，不支持手工登记'
+      return
+    }
     createValues.value = Object.fromEntries(meta.fields.map((field) => [field, '']))
+    createRequestId.value = makeRequestId(meta.key)
     errorMessage.value = ''
+    noticeMessage.value = ''
     showCreate.value = true
   }
 
@@ -134,8 +182,9 @@ export function useWorkbench(moduleKey: Ref<string>) {
     creating.value = true
     errorMessage.value = ''
     try {
-      const result = await createEntry(meta.key, createValues.value)
+      const result = await createEntry(meta.key, createValues.value, createRequestId.value)
       if (!result.ok) throw new Error(result.message)
+      noticeMessage.value = result.replayed ? '重投已回到同一份登记回执，未重复建档' : ''
       showCreate.value = false
       await reload()
     } catch (error) {
@@ -147,9 +196,21 @@ export function useWorkbench(moduleKey: Ref<string>) {
 
   async function runAction(action: string, row: EntryRow) {
     errorMessage.value = ''
+    noticeMessage.value = ''
+    lastBlocking.value = null
     try {
-      const result = await applyAction(meta.key, Number(row.id), action)
+      // 幂等键带上当前状态：响应丢失立即重投（状态未变）回放同一次结果；
+      // 后续从新状态再次合法执行时换键，作为一次新动作处理。
+      const requestId = `${meta.key}:${row.id}:${action}:${row.status}`
+      const result: ActionResult = await applyAction(meta.key, Number(row.id), action, requestId)
+      if (result.blocking) {
+        lastBlocking.value = result.blocking
+        throw new Error(result.blocking.message || result.message)
+      }
       if (!result.ok) throw new Error(result.message)
+      noticeMessage.value = result.replayed
+        ? '响应丢失后的重投：服务端回到同一次已落库结果，未重复处理'
+        : ''
       await reload()
     } catch (error) {
       errorMessage.value = error instanceof Error ? error.message : '操作失败'
@@ -168,7 +229,20 @@ export function useWorkbench(moduleKey: Ref<string>) {
   async function rowClick(row: EntryRow) {
     selectedRow.value = row
     errorMessage.value = ''
+    sealingInfo.value = null
+    resumeInfo.value = null
+    rowCrossChain.value = null
     try {
+      if (meta.key === 'borehole_record') {
+        // 钻孔详情的封孔入口：关联本孔实际阻断的观测、准备回执与现场交接。
+        sealingInfo.value = await fetchSealingDetail(String(row['钻孔编号']))
+        return
+      }
+      if (meta.key === 'sealing_preparation') {
+        // 工长用原准备号恢复：区分原准备恢复与曾被退回需重新核验。
+        resumeInfo.value = await fetchPreparationResume(String(row['准备编号']))
+        return
+      }
       rowCrossChain.value = await fetchCrossChain(meta.key, Number(row.id))
     } catch {
       rowCrossChain.value = null
@@ -204,6 +278,7 @@ export function useWorkbench(moduleKey: Ref<string>) {
     rows,
     total,
     errorMessage,
+    noticeMessage,
     filters,
     filterFields,
     showCreate,
@@ -213,6 +288,9 @@ export function useWorkbench(moduleKey: Ref<string>) {
     crossSummary,
     selectedRow,
     rowCrossChain,
+    sealingInfo,
+    resumeInfo,
+    lastBlocking,
     stats,
     statusSummary,
     boreholeProgress,

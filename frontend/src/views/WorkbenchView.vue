@@ -6,7 +6,7 @@
         <p class="page-desc">{{ meta.desc }}</p>
       </div>
       <div class="page-actions">
-        <button class="btn primary" data-testid="open-create" type="button" @click="openCreate">
+        <button v-if="!meta.readonly" class="btn primary" data-testid="open-create" type="button" @click="openCreate">
           登记{{ meta.entity }}
         </button>
         <button class="btn" data-testid="export" type="button" @click="exportRows">
@@ -17,6 +17,8 @@
         </button>
       </div>
     </header>
+
+    <p v-if="noticeMessage" class="notice-text" data-testid="replay-notice">{{ noticeMessage }}</p>
 
     <div class="stat-row">
       <article v-for="item in stats" :key="item.label" class="stat-card">
@@ -44,6 +46,41 @@
           <span class="bh-depth">{{ bh.depth }}m</span>
         </div>
       </div>
+    </div>
+
+    <!-- 封孔入口 (borehole_record 专属)：关联本孔实际阻断的观测，老准备回执不能代替完成 -->
+    <div v-if="meta.key === 'borehole_record' && sealingInfo" class="dashboard-section sealing-panel"
+         data-testid="sealing-entry">
+      <h3>封孔入口 — {{ sealingInfo.borehole['钻孔编号'] }}</h3>
+      <div v-if="sealingInfo.blocking_groundwater_obs" class="blocking-card" data-testid="blocking-obs">
+        <strong>实际阻断观测：</strong>
+        <span>水文记录 #{{ sealingInfo.blocking_groundwater_obs.id }}（稳定水位
+          {{ sealingInfo.blocking_groundwater_obs['稳定水位'] }} 米，状态
+          {{ sealingInfo.blocking_groundwater_obs.status }}）</span>
+        <p v-if="sealingInfo.active_handling" class="blocking-detail">
+          处置单 {{ sealingInfo.active_handling['处置编号'] }}：{{ sealingInfo.active_handling['异常说明'] }}
+          ｜原测量值 {{ sealingInfo.active_handling['原测量值'] }} 米保留待复测
+        </p>
+      </div>
+      <div v-else class="clean-card">本孔当前无生效中的异常观测阻断。</div>
+      <ul class="sealing-list">
+        <li v-for="prep in sealingInfo.preparations" :key="prep.id">
+          准备回执 {{ prep['准备编号'] }}：
+          <span :class="statusBadge(String(prep.status))">{{ prep.status }}</span>
+          <template v-if="prep['阻断观测号']"> ｜阻断观测 #{{ prep['阻断观测号'] }}</template>
+        </li>
+        <li v-for="hand in sealingInfo.handovers" :key="hand.id">
+          现场交接 {{ hand['交接编号'] }}（原准备号 {{ hand['原准备号'] }}）：
+          <span :class="statusBadge(String(hand.status))">{{ hand.status }}</span>
+          ｜完工 {{ hand['实际完工时间'] }} ｜负责人 {{ hand['现场负责人'] }}
+        </li>
+        <li v-if="!sealingInfo.preparations.length && !sealingInfo.handovers.length" class="empty-hint">
+          暂无封孔凭证：先办封孔准备，再由班组在现场交接页登记实际完工
+        </li>
+      </ul>
+      <p class="sealing-flag" :class="{ blocked: !sealingInfo.sealable }">
+        {{ sealingInfo.sealable ? '已具备封孔条件，可由值班端执行封孔' : '当前不可执行封孔：准备回执不能代替封孔完成' }}
+      </p>
     </div>
 
     <!-- 地层可视化 (stratum_layer 专属) -->
@@ -149,6 +186,38 @@
             <span>{{ selectedRow[field] || '—' }}</span>
           </div>
         </div>
+
+        <!-- 封孔准备按原号恢复：区分原准备恢复与退回后需重新核验 -->
+        <div v-if="resumeInfo" class="detail-chain" data-testid="resume-panel">
+          <h4>原准备号恢复</h4>
+          <p class="resume-state" :class="{ returned: resumeInfo.resume_state === '退回待重新核验' }">
+            {{ resumeInfo.resume_state }}
+          </p>
+          <p class="resume-hint">{{ resumeInfo.resume_hint }}</p>
+          <p v-if="resumeInfo.active_handling" class="blocking-detail">
+            待处置异常：{{ resumeInfo.active_handling['处置编号'] }}
+            （原测量值 {{ resumeInfo.active_handling['原测量值'] }} 米）
+          </p>
+          <p v-if="resumeInfo.handover" class="resume-hint">
+            已收现场交接 {{ resumeInfo.handover['交接编号'] }}，
+            实际完工 {{ resumeInfo.handover['实际完工时间'] }}
+          </p>
+        </div>
+
+        <!-- 封孔阻断时返回的实际阻断观测，可凭原申请号继续 -->
+        <div v-if="meta.key === 'borehole_record' && sealingInfo" class="detail-chain">
+          <h4>封孔关联事实</h4>
+          <p v-if="sealingInfo.blocking_groundwater_obs" class="blocking-detail" data-testid="detail-blocking">
+            阻断观测 #{{ sealingInfo.blocking_groundwater_obs.id }}：
+            原稳定水位 {{ sealingInfo.blocking_groundwater_obs['稳定水位'] }} 米
+          </p>
+          <p v-else class="resume-hint">本孔无生效异常观测。</p>
+          <p v-for="h in sealingInfo.all_handling" :key="h.id" class="resume-hint">
+            处置单 {{ h['处置编号'] }}（{{ h.status }}）：原测量值 {{ h['原测量值'] }} 米
+            <template v-if="h['复测结论']">｜复测结论：{{ h['复测结论'] }}</template>
+          </p>
+        </div>
+
         <div v-if="rowCrossChain" class="detail-chain">
           <h4>数据链路追溯</h4>
           <div class="chain-path">
@@ -158,7 +227,7 @@
             </span>
           </div>
         </div>
-        <button class="btn" type="button" @click="selectedRow = null; rowCrossChain = null">关闭</button>
+        <button class="btn" type="button" @click="selectedRow = null; rowCrossChain = null; sealingInfo = null; resumeInfo = null">关闭</button>
       </div>
     </div>
 
@@ -180,8 +249,27 @@
 
     <footer class="page-foot">
       <span>共 {{ total }} 条{{ meta.name }}记录</span>
-      <span v-if="errorMessage" class="error-text">{{ errorMessage }}</span>
+      <span v-if="errorMessage" class="error-text" data-testid="error-message">{{ errorMessage }}</span>
     </footer>
+
+    <!-- 动作被关联业务阻断：展示实际阻断记录与可继续的原申请号 -->
+    <div v-if="lastBlocking" class="modal-backdrop" data-testid="blocking-modal" @click.self="lastBlocking = null">
+      <div class="modal">
+        <h3>业务被关联记录阻断</h3>
+        <p class="blocking-detail">{{ lastBlocking.message }}</p>
+        <div class="detail-grid">
+          <div v-if="lastBlocking.preparation_no" class="detail-field">
+            <label>可继续办理的原准备号</label>
+            <span>{{ lastBlocking.preparation_no }}</span>
+          </div>
+          <div v-if="lastBlocking.borehole_id" class="detail-field">
+            <label>钻孔编号</label>
+            <span>{{ lastBlocking.borehole_id }}</span>
+          </div>
+        </div>
+        <button class="btn primary" type="button" @click="lastBlocking = null">知道了</button>
+      </div>
+    </div>
   </section>
 </template>
 
@@ -193,13 +281,13 @@ const props = defineProps<{ moduleKey: string }>()
 const moduleKeyRef = toRef(props, 'moduleKey')
 
 const {
-  meta, rows, total, errorMessage, filters, filterFields,
+  meta, rows, total, errorMessage, noticeMessage, filters, filterFields,
   showCreate, creating, createValues, showCrossFeatures,
-  crossSummary, selectedRow, rowCrossChain,
+  crossSummary, selectedRow, rowCrossChain, sealingInfo, resumeInfo, lastBlocking,
   stats, statusSummary, boreholeProgress, stratumVisualData,
   testLinkageData, statusBadge,
   resetFilters, exportRows, openCreate, submitCreate,
-  runAction, loadCrossSummary, rowClick,
+  runAction, loadCrossSummary, rowClick, reload,
 } = useWorkbench(moduleKeyRef)
 </script>
 
@@ -260,4 +348,19 @@ const {
 .badge-active { color: #1e40af; font-weight: 600; }
 .badge-progress { color: #047857; font-weight: 600; }
 .badge-done { color: #6b7280; }
+
+.notice-text { margin: 8px 0; padding: 8px 12px; background: #ecfdf5; border: 1px solid #6ee7b7; border-radius: 6px; color: #047857; font-size: 13px; }
+
+.sealing-panel { background: #f8fafc; }
+.blocking-card { padding: 10px 12px; background: #fef2f2; border: 1px solid #fca5a5; border-radius: 6px; color: #991b1b; }
+.clean-card { padding: 8px 12px; background: #f0fdf4; border: 1px solid #86efac; border-radius: 6px; color: #166534; font-size: 13px; }
+.blocking-detail { margin: 6px 0 0; font-size: 12px; color: #991b1b; }
+.sealing-list { margin: 10px 0; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: #374151; }
+.sealing-list .empty-hint { list-style: none; margin-left: -18px; color: #9ca3af; }
+.sealing-flag { font-size: 13px; font-weight: 600; color: #166534; }
+.sealing-flag.blocked { color: #b45309; }
+
+.resume-state { font-weight: 700; color: #1e40af; margin: 4px 0; }
+.resume-state.returned { color: #b91c1c; }
+.resume-hint { font-size: 12px; color: #4b5563; margin: 4px 0; }
 </style>

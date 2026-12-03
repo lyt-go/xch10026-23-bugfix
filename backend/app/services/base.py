@@ -173,9 +173,21 @@ class BaseModuleService:
     def get_entry(self, entry_id: int) -> dict[str, Any] | None:
         return store.find(self.MODULE, entry_id)
 
-    def create_entry(self, values: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
+    def create_entry(
+        self, values: dict[str, Any], request_id: str | None = None
+    ) -> tuple[dict[str, Any] | None, list[str]]:
+        # 幂等：重投同一登记请求直接返回同一份回执，不重复建档。
+        cached = store.idem_get(request_id or "", "create")
+        if cached is not None:
+            return cached.get("entry"), list(cached.get("errors", []))
         with store.edit(self.MODULE):
-            return self._create_entry(values)
+            entry, errors = self._create_entry(values)
+        store.idem_put(
+            request_id or "",
+            "create",
+            {"entry": entry, "errors": errors},
+        )
+        return entry, errors
 
     def _create_entry(self, values: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
         missing = [
@@ -204,33 +216,63 @@ class BaseModuleService:
         rows.append(entry)
         return entry, []
 
-    def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
-        with store.edit(self.MODULE):
-            return self._run_action(entry_id, action)
+    def run_action(
+        self,
+        entry_id: int,
+        action: str,
+        request_id: str | None = None,
+        remark: str | None = None,
+    ) -> tuple[dict[str, Any] | None, str, dict[str, Any] | None, bool]:
+        """执行动作，返回 (记录, 消息, 阻断信息, 是否为重投回放)。
 
-    def _run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
+        阻断信息携带实际拦截本动作的关联记录（如生效中的异常观测），
+        让调用方可以拿着原申请号继续办理，而不是只得到一句报错。
+        """
+        cached = store.idem_get(request_id or "", "action")
+        if cached is not None:
+            return (
+                cached.get("entry"),
+                str(cached.get("message", "")),
+                cached.get("blocking"),
+                True,
+            )
+        with store.edit(self.MODULE):
+            entry, message, blocking = self._run_action(entry_id, action, remark)
+        store.idem_put(
+            request_id or "",
+            "action",
+            {"entry": entry, "message": message, "blocking": blocking},
+        )
+        return entry, message, blocking, False
+
+    def _run_action(
+        self,
+        entry_id: int,
+        action: str,
+        remark: str | None = None,
+    ) -> tuple[dict[str, Any] | None, str, dict[str, Any] | None]:
         entry = store.find(self.MODULE, entry_id)
         if entry is None:
-            return None, f"{self.ENTITY} {entry_id} 不存在或已归档"
+            return None, f"{self.ENTITY} {entry_id} 不存在或已归档", None
         target = self.ACTION_RULES.get(action)
         if target is None:
-            return None, f"动作「{action}」不属于{self.MODULE}可执行范围"
+            return None, f"动作「{action}」不属于{self.MODULE}可执行范围", None
 
         # 跨模块操作前约束检查
         constraint_err = self._check_cross_constraint(entry, action, target)
         if constraint_err:
-            return None, constraint_err
+            return None, constraint_err, self._blocking_info(entry, action, constraint_err)
 
         hold = self.ACTION_HOLD
         if hold and action == hold["action"]:
             field = hold["match_field"]
             if not entry.get(field):
-                return None, f"缺少{field}，无法核验"
+                return None, f"缺少{field}，无法核验", None
             if any(
                 row.get(field) == entry[field] and row["status"] == hold["source_status"]
                 for row in store.rows(hold["source"])
             ):
-                return None, hold["message"]
+                return None, hold["message"], None
 
         entry["status"] = target
         entry["pending"] = target not in ("已确认", self.STATUS_ORDER[-1])
@@ -239,7 +281,13 @@ class BaseModuleService:
         # 动作后副作用：联动上一级模块状态
         self._propagate_status_change(entry, action, target)
 
-        return entry, f"{self.ENTITY}已{action}"
+        return entry, f"{self.ENTITY}已{action}", None
+
+    def _blocking_info(
+        self, entry: dict[str, Any], action: str, constraint_err: str
+    ) -> dict[str, Any] | None:
+        """约束失败时附带实际阻断业务的记录；默认不附带，由领域服务覆盖。"""
+        return None
 
     # ------------ 跨模块引用验证 ------------
 
